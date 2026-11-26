@@ -1,0 +1,103 @@
+name: Mapa do Brasil
+
+# Recorta o Brasil do mapa mundial do Protomaps (dados do OpenStreetMap), divide em partes de
+# 1 GiB (as Releases do GitHub aceitam até 2 GiB por arquivo) e publica numa Release deste
+# repositório público. Rode à mão: aba Actions › Mapa do Brasil › Run workflow (~30 minutos).
+# Em repositório público os minutos do GitHub Actions são grátis.
+on:
+  workflow_dispatch:
+    inputs:
+      data:
+        description: "Data da build do Protomaps (AAAAMMDD). Vazio = a mais recente."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  mapa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GOTOOLCHAIN: auto
+      GH_TOKEN: ${{ github.token }}
+      BBOX: "-74.1,-33.9,-28.7,5.4" # Brasil com folga, incluindo Fernando de Noronha e Trindade
+      PARTE: "1073741824" # 1 GiB; os apps usam o mesmo valor
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Ferramenta pmtiles
+        run: |
+          go install github.com/protomaps/go-pmtiles@v1.31.2
+          df -h . | tail -1
+
+      - name: Recorta o Brasil
+        id: recorte
+        run: |
+          DATA="${{ inputs.data }}"
+          if [ -z "$DATA" ]; then
+            DATA=$(curl -fsS https://build-metadata.protomaps.dev/builds.json | python3 -c 'import sys,json; print(json.load(sys.stdin)[-1]["key"][:8])')
+          fi
+          ARQ="brasil-$DATA.pmtiles"
+          ~/go/bin/go-pmtiles extract "https://build.protomaps.com/$DATA.pmtiles" "$ARQ" --bbox="$BBOX" --maxzoom=15 --download-threads=8
+          ~/go/bin/go-pmtiles show "$ARQ" | head -20
+          ls -l "$ARQ"
+          head -c 127 "$ARQ" > cabecalho.bin
+          echo "data=$DATA" >> "$GITHUB_OUTPUT"
+          echo "arquivo=$ARQ" >> "$GITHUB_OUTPUT"
+
+      - name: Divide em partes de 1 GiB (de trás para frente, para caber no disco)
+        env:
+          ARQ: ${{ steps.recorte.outputs.arquivo }}
+        run: |
+          TAM=$(stat -c %s "$ARQ")
+          N=$(( (TAM + PARTE - 1) / PARTE ))
+          for (( i=N-1; i>=0; i-- )); do
+            tail -c +$(( i * PARTE + 1 )) "$ARQ" > "$ARQ.$(printf %03d $i)"
+            truncate -s $(( i * PARTE )) "$ARQ"
+          done
+          rm -f "$ARQ"
+          sha256sum "$ARQ".* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          echo "Partes: $N, total $TAM bytes"
+
+      - name: Publica a Release
+        env:
+          ARQ: ${{ steps.recorte.outputs.arquivo }}
+          DATA: ${{ steps.recorte.outputs.data }}
+        run: |
+          cat > notas.md <<EOF
+          Mapa do Brasil para o Kyonme Survivor, recortado da build $DATA do Protomaps, até o zoom 15, dividido em partes de 1 GiB.
+          Os apps baixam só o pedaço da cidade de cada pessoa. Este arquivo não é para baixar inteiro.
+
+          Dados do mapa © colaboradores do OpenStreetMap, disponíveis sob a Open Database License (ODbL 1.0): https://www.openstreetmap.org/copyright
+          Mapa base: Protomaps (https://protomaps.com).
+          EOF
+          gh release create "mapa-$DATA" "$ARQ".* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --title "Mapa do Brasil ($DATA)" --notes-file notas.md
+
+      - name: Confere o download anônimo por faixa de bytes
+        env:
+          ARQ: ${{ steps.recorte.outputs.arquivo }}
+          DATA: ${{ steps.recorte.outputs.data }}
+        run: |
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/mapa-$DATA/$ARQ.000"
+          codigo=$(curl -sL -o teste.bin -w "%{http_code}" -H "Range: bytes=0-126" "$URL")
+          echo "HTTP $codigo, $(stat -c %s teste.bin) bytes"
+          if [ "$codigo" != "206" ] || ! cmp -s teste.bin cabecalho.bin; then
+            echo "::error::O download por faixa não funcionou. O repositório precisa ser PÚBLICO."
+            exit 1
+          fi
+          {
+            echo "### Mapa publicado"
+            echo
+            echo "Crie (ou atualize) a variável **KS_MAP_SOURCE** no repositório dos apps com:"
+            echo
+            echo '```'
+            echo "https://github.com/$GITHUB_REPOSITORY/releases/download/mapa-$DATA/$ARQ.{parte}"
+            echo '```'
+            echo "Depois gere de novo os apps (workflows Windows e Android)."
+          } >> "$GITHUB_STEP_SUMMARY"
