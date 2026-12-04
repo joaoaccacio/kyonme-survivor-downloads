@@ -25,7 +25,7 @@ jobs:
       BBOX: "-74.1,-33.9,-28.7,5.4" # Brasil com folga, incluindo Fernando de Noronha e Trindade
       PARTE: "1073741824" # 1 GiB; os apps usam o mesmo valor
     steps:
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.24"
           cache: false
@@ -37,10 +37,18 @@ jobs:
 
       - name: Recorta o Brasil
         id: recorte
+        env:
+          # A data digitada entra por variável de ambiente (e não colada no script) e só passa se for AAAAMMDD:
+          # ela vira nome de arquivo, endereço e nome da Release.
+          DATA_PEDIDA: ${{ inputs.data }}
         run: |
-          DATA="${{ inputs.data }}"
+          DATA="$DATA_PEDIDA"
           if [ -z "$DATA" ]; then
             DATA=$(curl -fsS https://build-metadata.protomaps.dev/builds.json | python3 -c 'import sys,json; print(json.load(sys.stdin)[-1]["key"][:8])')
+          fi
+          if ! [[ "$DATA" =~ ^[0-9]{8}$ ]]; then
+            echo "::error::Data inválida ($DATA). Use AAAAMMDD, por exemplo 20261201."
+            exit 1
           fi
           ARQ="brasil-$DATA.pmtiles"
           ~/go/bin/go-pmtiles extract "https://build.protomaps.com/$DATA.pmtiles" "$ARQ" --bbox="$BBOX" --maxzoom=15 --download-threads=8
